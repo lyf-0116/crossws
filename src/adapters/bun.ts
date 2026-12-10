@@ -1,7 +1,7 @@
 import type { WebSocketHandler, ServerWebSocket, Server } from "bun";
 import type { AdapterInstance, Adapter } from "../adapter.ts";
 import type { BunOptions } from "./_options.ts";
-import { toBufferLike } from "../utils.ts";
+import { flushWebSocket, toBufferLike } from "../utils.ts";
 import { adapterUtils, getPeers, DEFAULT_IDLE_TIMEOUT } from "../adapter.ts";
 import { AdapterHookable } from "../hooks.ts";
 import { Message } from "../message.ts";
@@ -80,6 +80,7 @@ const bunAdapter: Adapter<BunAdapter, BunOptions> = (options = {}) => {
         const peers = getPeers(globalPeers, ws.data.namespace);
         const peer = getPeer(ws, peers, baseUtils.sync, hooks);
         peers.delete(peer);
+        ws.data.peer = undefined;
         hooks.callHook("close", peer, { code, reason });
       },
       drain: (ws) => {
@@ -149,11 +150,15 @@ class BunPeer extends Peer<{
   }
 
   send(data: unknown, options?: { compress?: boolean }): number {
-    return this._internal.ws.send(toBufferLike(data), options?.compress);
+    const result = this._internal.ws.send(toBufferLike(data), options?.compress);
+    flushWebSocket(this._internal.ws);
+    return result;
   }
 
   _publish(topic: string, data: unknown, options?: { compress?: boolean }): number {
-    return this._internal.ws.publish(topic, toBufferLike(data), options?.compress);
+    const result = this._internal.ws.publish(topic, toBufferLike(data), options?.compress);
+    flushWebSocket(this._internal.ws);
+    return result;
   }
 
   override subscribe(topic: string): void {

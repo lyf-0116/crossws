@@ -34,6 +34,25 @@ export function toBufferLike(val: any): BufferLike {
 }
 
 /**
+ * Flush a transport that buffers frames until told otherwise.
+ *
+ * Standard WebSocket implementations send immediately, so this is a no-op for
+ * them. Edge/serverless adapters occasionally expose a `flush()` extension
+ * (or a test double that models one); forwarding the call keeps single-message
+ * latency identical instead of letting a batch accumulate.
+ */
+export function flushWebSocket(ws: unknown): void {
+  const flush = (ws as { flush?: () => void } | undefined)?.flush;
+  if (typeof flush === "function") {
+    try {
+      flush.call(ws);
+    } catch {
+      // The socket may have closed between send() and flush().
+    }
+  }
+}
+
+/**
  * Normalize an arbitrary publish payload to a value a sync driver can relay
  * (a string or a `Uint8Array`).
  */

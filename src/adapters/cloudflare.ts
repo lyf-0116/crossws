@@ -4,8 +4,8 @@ import type { AdapterInstance, Adapter } from "../adapter.ts";
 import type { CloudflareOptions, CloudflareDurableStub } from "./_options.ts";
 import type * as web from "../../types/web.ts";
 import { env as cfGlobalEnv } from "cloudflare:workers";
-import { toBufferLike } from "../utils.ts";
-import { adapterUtils, getPeers } from "../adapter.ts";
+import { flushWebSocket, toBufferLike } from "../utils.ts";
+import { adapterUtils, DEFAULT_IDLE_TIMEOUT, getPeers } from "../adapter.ts";
 import { AdapterHookable } from "../hooks.ts";
 import { Message } from "../message.ts";
 import { Peer, type PeerContext } from "../peer.ts";
@@ -17,11 +17,48 @@ export type { CloudflareOptions } from "./_options.ts";
 
 type ResolveDurableStub = NonNullable<CloudflareOptions["resolveDurableStub"]>;
 
+// Keepalive traffic is only needed after a quiet period. Tracking the last
+// application frame (in either direction) avoids injecting empty frames into a
+// busy connection while still keeping an idle one alive.
+const lastActivity = new WeakMap<object, number>();
+const touch = (ws: object) => lastActivity.set(ws, Date.now());
+const isIdle = (ws: object, idleMs: number) => {
+  const last = lastActivity.get(ws);
+  return last === undefined || Date.now() - last >= idleMs;
+};
+
 // https://developers.cloudflare.com/durable-objects/examples/websocket-hibernation-server/
 
 const cloudflareAdapter: Adapter<CloudflareDurableAdapter, CloudflareOptions> = (opts = {}) => {
   const hooks = new AdapterHookable(opts);
   const globalPeers = new Map<string, Set<CloudflareDurablePeer | CloudflareFallbackPeer>>();
+  const idleTimeoutMs = (opts.idleTimeout ?? DEFAULT_IDLE_TIMEOUT) * 1000;
+
+  // Plain Workers (the fallback path) do not expose WebSocket ping frames, so
+  // a keepalive is sent as an empty binary frame when `ping()` is unavailable.
+  // A single shared timer keeps this cheap even with thousands of peers.
+  const liveFallbackPeers = new Set<CloudflareFallbackPeer>();
+  let fallbackHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  const stopFallbackHeartbeat = () => {
+    if (fallbackHeartbeatTimer !== undefined) {
+      clearInterval(fallbackHeartbeatTimer);
+      fallbackHeartbeatTimer = undefined;
+    }
+  };
+  const startFallbackHeartbeat = () => {
+    if (idleTimeoutMs <= 0 || fallbackHeartbeatTimer !== undefined) {
+      return;
+    }
+    fallbackHeartbeatTimer = setInterval(() => {
+      for (const peer of liveFallbackPeers) {
+        if (isIdle(peer._socket, idleTimeoutMs)) {
+          peer._sendHeartbeat();
+        }
+      }
+    }, idleTimeoutMs);
+    // Node-like runtimes should not be kept alive by the keepalive alone.
+    fallbackHeartbeatTimer.unref?.();
+  };
 
   const resolveDurableStub: ResolveDurableStub =
     opts.resolveDurableStub ||
@@ -36,6 +73,62 @@ const cloudflareAdapter: Adapter<CloudflareDurableAdapter, CloudflareOptions> = 
 
   const baseUtils = adapterUtils(globalPeers, opts);
   const { publish: durablePublish, ...utils } = baseUtils;
+
+  const durableStorage = (obj: DurableObject): DurableObject["ctx"]["storage"] | undefined =>
+    (obj as DurableObjectPub).ctx?.storage;
+
+  const scheduleDurableHeartbeat = (obj: DurableObject) => {
+    if (idleTimeoutMs <= 0) {
+      return;
+    }
+    const storage = durableStorage(obj);
+    const target = Date.now() + idleTimeoutMs;
+    const apply = (current: number | null | undefined) => {
+      // Never postpone an alarm that is already due sooner: new connections
+      // must not starve an older idle peer of its keepalive.
+      if (current == null || current > target) {
+        try {
+          storage?.setAlarm?.(target);
+        } catch {
+          // Storage may be unavailable while the object is shutting down.
+        }
+      }
+    };
+    try {
+      const current = storage?.getAlarm?.();
+      if (current && typeof (current as PromiseLike<number | null>).then === "function") {
+        Promise.resolve(current)
+          .then(apply)
+          .catch(() => apply(undefined));
+      } else {
+        apply(current as number | null | undefined);
+      }
+    } catch {
+      apply(undefined);
+    }
+  };
+
+  const clearDurableHeartbeat = (obj: DurableObject) => {
+    try {
+      durableStorage(obj)?.deleteAlarm?.();
+    } catch {
+      // ignore
+    }
+  };
+
+  const runDurableHeartbeat = async (obj: DurableObject) => {
+    const websockets = (obj as DurableObjectPub).ctx?.getWebSockets?.() || [];
+    for (const ws of websockets) {
+      if (isIdle(ws as object, idleTimeoutMs)) {
+        sendKeepalive(ws as AugmentedWebSocket);
+      }
+    }
+    if (websockets.length > 0) {
+      scheduleDurableHeartbeat(obj);
+    } else {
+      clearDurableHeartbeat(obj);
+    }
+  };
 
   return {
     ...utils,
@@ -68,24 +161,61 @@ const cloudflareAdapter: Adapter<CloudflareDurableAdapter, CloudflareOptions> = 
         namespace,
       });
       peers.add(peer);
+      liveFallbackPeers.add(peer);
+      startFallbackHeartbeat();
       server.accept();
       hooks.callHook("open", peer);
-      server.addEventListener("message", (event) => {
+
+      // Keep the Worker invocation alive for as long as the socket is open.
+      // Without this a serverless isolate may be suspended once the upgrade
+      // response is returned, so timers (including the keepalive above) stop
+      // running and an intermediary reaps the idle connection.
+      let settleClosed!: () => void;
+      const closed = new Promise<void>((resolve) => (settleClosed = resolve));
+      try {
+        cfCtx?.waitUntil?.(closed);
+      } catch {
+        // Some local/minimal runtimes expose `waitUntil` but reject foreign
+        // promises; keepalive timers still work while the invocation is alive.
+      }
+
+      function onMessage(event: any) {
+        touch(server);
         hooks.callHook(
           "message",
           peer,
           new Message(event.data, peer, event as unknown as MessageEvent),
         );
-      });
-      server.addEventListener("error", (event) => {
+      }
+      function cleanup(keepClose = false) {
+        liveFallbackPeers.delete(peer);
+        if (liveFallbackPeers.size === 0) {
+          stopFallbackHeartbeat();
+        }
+        server.removeEventListener("message", onMessage);
+        server.removeEventListener("error", onError);
+        if (!keepClose) {
+          server.removeEventListener("close", onClose);
+        }
+      }
+      function onError(event: any) {
+        // Keep the close listener: Workers normally emits `close` after an
+        // error, and that event is what carries the real code/reason.
+        cleanup(true);
         peers.delete(peer);
-        hooks.callHook("error", peer, new WSError(event.error));
-      });
-      server.addEventListener("close", (event) => {
+        settleClosed();
+        hooks.callHook("error", peer, new WSError((event as { error?: unknown }).error ?? event));
+      }
+      function onClose(event: any) {
+        cleanup();
         peers.delete(peer);
-        hooks.callHook("close", peer, event);
+        settleClosed();
+        hooks.callHook("close", peer, { code: event.code, reason: event.reason });
         server.close();
-      });
+      }
+      server.addEventListener("message", onMessage);
+      server.addEventListener("error", onError);
+      server.addEventListener("close", onClose);
 
       return new Response(null, {
         status: 101,
@@ -93,8 +223,19 @@ const cloudflareAdapter: Adapter<CloudflareDurableAdapter, CloudflareOptions> = 
         headers: upgradeHeaders,
       }) as unknown as Response;
     },
-    handleDurableInit: async (_obj, _state, _env) => {
-      // placeholder
+    handleDurableInit: async (obj, _state, _env) => {
+      // Durable Objects hibernate, so a `setInterval` cannot be relied on for
+      // keepalive traffic. Install an alarm handler (when the app does not
+      // define one) and use storage alarms to wake the object to ping peers.
+      const target = obj as DurableObject & { alarm?: () => unknown };
+      if (typeof target.alarm !== "function") {
+        try {
+          target.alarm = () => runDurableHeartbeat(obj);
+        } catch {
+          // A sealed object cannot be extended; apps can call
+          // `handleDurableAlarm` from their own `alarm()` instead.
+        }
+      }
     },
     handleDurableUpgrade: async (obj, request) => {
       const { upgradeHeaders, endResponse, namespace } = await hooks.upgrade(request as Request);
@@ -116,6 +257,7 @@ const cloudflareAdapter: Adapter<CloudflareDurableAdapter, CloudflareOptions> = 
       );
       peers.add(peer);
       (obj as DurableObjectPub).ctx.acceptWebSocket(server);
+      scheduleDurableHeartbeat(obj);
       await hooks.callHook("open", peer);
 
       return new Response(null, {
@@ -132,6 +274,7 @@ const cloudflareAdapter: Adapter<CloudflareDurableAdapter, CloudflareOptions> = 
         undefined,
         baseUtils.sync,
       );
+      touch(ws as object);
       await hooks.callHook("message", peer, new Message(message, peer));
     },
     handleDurableClose: async (obj, ws, code, reason, wasClean) => {
@@ -144,8 +287,26 @@ const cloudflareAdapter: Adapter<CloudflareDurableAdapter, CloudflareOptions> = 
       );
       const peers = getPeers(globalPeers, peer.namespace);
       peers.delete(peer);
-      const details = { code, reason, wasClean };
-      await hooks.callHook("close", peer, details);
+      CloudflareDurablePeer._forget(ws as AugmentedWebSocket);
+      if (wasClean) {
+        // Complete the closing handshake from the server side as well. An
+        // abnormal 1006 close has no frame to acknowledge.
+        try {
+          (ws as CF.WebSocket).close(code, reason);
+        } catch {
+          // already closed
+        }
+      }
+      await hooks.callHook("close", peer, { code, reason });
+      const remaining = (obj as DurableObjectPub).ctx?.getWebSockets?.() || [];
+      if (remaining.length === 0) {
+        clearDurableHeartbeat(obj);
+      } else {
+        scheduleDurableHeartbeat(obj);
+      }
+    },
+    handleDurableAlarm: async (obj, _state, _env) => {
+      await runDurableHeartbeat(obj);
     },
     handleDurablePublish: async (_obj, topic, data, opts) => {
       return durablePublish(topic, data, opts);
@@ -198,7 +359,10 @@ class CloudflareDurablePeer extends Peer<{
   }
 
   send(data: unknown) {
-    return this._internal.ws.send(toBufferLike(data));
+    touch(this._internal.ws);
+    const result = this._internal.ws.send(toBufferLike(data));
+    flushWebSocket(this._internal.ws);
+    return result;
   }
 
   override subscribe(topic: string): void {
@@ -223,13 +387,28 @@ class CloudflareDurablePeer extends Peer<{
       }
       const state = getAttachedState(ws);
       if (state.t?.has(topic)) {
+        touch(ws);
         ws.send(dataBuff);
+        flushWebSocket(ws);
       }
     }
   }
 
   close(code?: number, reason?: string) {
     this._internal.ws.close(code, reason);
+  }
+
+  override ping(data?: unknown): number | void {
+    return sendKeepalive(this._internal.ws, data);
+  }
+
+  static _forget(ws: AugmentedWebSocket): void {
+    try {
+      delete ws._crosswsPeer;
+      delete ws._crosswsState;
+    } catch {
+      // A runtime may expose a non-configurable socket wrapper.
+    }
   }
 
   static _restore(
@@ -275,7 +454,9 @@ class CloudflareFallbackPeer extends Peer<{
   namespace: string;
 }> {
   send(data: unknown) {
+    touch(this._internal.wsServer);
     this._internal.wsServer.send(toBufferLike(data));
+    flushWebSocket(this._internal.wsServer);
     return 0;
   }
 
@@ -289,11 +470,48 @@ class CloudflareFallbackPeer extends Peer<{
   }
 
   close(code?: number, reason?: string) {
-    this._internal.ws.close(code, reason);
+    // The accepted server-side endpoint owns the socket; the client endpoint
+    // is only what was handed back in the upgrade response.
+    this._internal.wsServer.close(code, reason);
+  }
+
+  _sendHeartbeat(): void {
+    sendKeepalive(this._internal.wsServer);
+  }
+
+  get _socket(): CF.WebSocket {
+    return this._internal.wsServer;
+  }
+
+  override ping(data?: unknown): number | void {
+    return sendKeepalive(this._internal.wsServer, data);
   }
 }
 
 // -- attached state utils ---
+
+function sendKeepalive(ws: CF.WebSocket | AugmentedWebSocket, data?: unknown): number | void {
+  touch(ws as object);
+  // Workers has no ping-frame API today. Feature-detect it for runtimes that
+  // add one, and otherwise send an empty binary frame: it is still traffic on
+  // the wire (so intermediaries don't reap the connection) without changing
+  // the shape of application messages.
+  const maybePing = (ws as { ping?: (data?: unknown) => number | void }).ping;
+  if (typeof maybePing === "function") {
+    try {
+      return maybePing.call(ws, data);
+    } catch {
+      // Fall through to a data frame if the runtime rejects ping payloads.
+    }
+  }
+  try {
+    ws.send(new Uint8Array(0));
+    flushWebSocket(ws);
+    return 0;
+  } catch {
+    // The socket may already be closing.
+  }
+}
 
 function getAttachedState(ws: AugmentedWebSocket): AttachedState {
   let state = ws._crosswsState;
@@ -365,4 +583,11 @@ export interface CloudflareDurableAdapter extends AdapterInstance {
     reason: string,
     wasClean: boolean,
   ): Promise<void>;
+
+  /**
+   * Run one durable keepalive sweep. Call this from your Durable Object's
+   * `alarm()` handler if you already define one (crossws otherwise installs a
+   * default `alarm()` in `handleDurableInit`).
+   */
+  handleDurableAlarm(obj: DurableObject, state: DurableObjectState, env: unknown): Promise<void>;
 }

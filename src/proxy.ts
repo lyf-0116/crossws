@@ -449,6 +449,7 @@ export function createWebSocketProxy(
       _clearTimeout(state);
       _clearIdleTimer(state);
       upstreams.delete(peer.id);
+      state.cleanup?.();
       try {
         // `ws` is undefined if the peer closed while an async target was still
         // resolving — nothing dialed yet, so there is nothing to close.
@@ -469,6 +470,7 @@ export function createWebSocketProxy(
       _clearTimeout(state);
       _clearIdleTimer(state);
       upstreams.delete(peer.id);
+      state.cleanup?.();
       try {
         state.ws?.close(1011, "Peer error");
       } catch {
@@ -492,6 +494,7 @@ interface UpstreamState {
   open: boolean;
   timeout: ReturnType<typeof setTimeout> | undefined;
   idleTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup?: () => void;
   lastActivity: number;
 }
 
@@ -552,7 +555,7 @@ function _dialUpstream(
   }
   state.ws = ws;
 
-  ws.addEventListener("open", () => {
+  function onOpen() {
     // The peer may have closed while the upstream was connecting.
     if (upstreams.get(peer.id) !== state) return;
     _clearTimeout(state);
@@ -571,16 +574,16 @@ function _dialUpstream(
     if (options.onUpstreamOpen) {
       _invokeCallback("onUpstreamOpen", () => options.onUpstreamOpen!(peer, { url }));
     }
-  });
+  }
 
-  ws.addEventListener("message", (event) => {
+  function onMessage(event: MessageEvent) {
     // An in-flight upstream message can still fire after the proxy tore down
     // this peer's state (timeout or buffer-limit close); don't leak it through.
     if (upstreams.get(peer.id) !== state) return;
     _safeSend(peer, event.data);
-  });
+  }
 
-  ws.addEventListener("close", (event) => {
+  function onClose(event: CloseEvent) {
     // Ignore if the state was already cleaned up (e.g. proxy-initiated
     // close or buffer limit); we only propagate unsolicited upstream
     // closures to the client.
@@ -592,9 +595,9 @@ function _dialUpstream(
       code: event.code,
       reason: event.reason,
     });
-  });
+  }
 
-  ws.addEventListener("error", (event) => {
+  function onError(event: Event) {
     if (upstreams.get(peer.id) !== state) return;
     _cleanupState(upstreams, peer.id, state);
     _safeClose(peer, 1011, "Upstream error");
@@ -603,7 +606,25 @@ function _dialUpstream(
       source: "upstream",
       error: (event as Partial<ErrorEvent>).error ?? event,
     });
-  });
+  }
+
+  ws.addEventListener("open", onOpen);
+  ws.addEventListener("message", onMessage);
+  ws.addEventListener("close", onClose);
+  ws.addEventListener("error", onError);
+
+  // The upstream WebSocket is owned by the caller-provided constructor and may
+  // outlive this proxy state (e.g. a runtime keeping a closed socket handle
+  // around). Remove every listener once the proxied connection is torn down so
+  // a long-lived process with many churned connections does not accumulate
+  // closures over peers and their buffers.
+  state.cleanup = () => {
+    ws.removeEventListener("open", onOpen);
+    ws.removeEventListener("message", onMessage);
+    ws.removeEventListener("close", onClose);
+    ws.removeEventListener("error", onError);
+    state.cleanup = undefined;
+  };
 }
 
 // Settle a connected peer (one whose target resolved) with `onUpstreamClose`.
@@ -642,6 +663,7 @@ function _cleanupState(
   _clearTimeout(state);
   _clearIdleTimer(state);
   upstreams.delete(id);
+  state.cleanup?.();
   try {
     state.ws?.close();
   } catch {

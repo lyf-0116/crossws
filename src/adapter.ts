@@ -243,6 +243,12 @@ export interface AdapterOptions {
    *   WebSocket idle timeout, which also auto-sends keepalive pings. These
    *   runtimes take **whole seconds**, so a fractional value is rounded down —
    *   a value below `1` may become `0` and disable liveness there; use `>= 1`.
+   * - **Cloudflare Workers / Durable Objects** — a shared keepalive timer
+   *   (fallback path) or storage alarm (hibernatable Durable Objects) sends
+   *   traffic after the connection has been idle, preventing intermediaries
+   *   from reaping it.
+   * - **SSE** — emits a protocol comment on the event stream (ignored by
+   *   `EventSource`) so the underlying HTTP response is not idle.
    *
    * Terminated peers surface through the normal `close` hook (Node reports
    * code `1006`), so any `close`/`error` teardown — including

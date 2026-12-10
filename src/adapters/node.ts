@@ -1,5 +1,5 @@
 import type { AdapterOptions, AdapterInstance, Adapter } from "../adapter.ts";
-import { toBufferLike } from "../utils.ts";
+import { flushWebSocket, toBufferLike } from "../utils.ts";
 import { adapterUtils, getPeers, DEFAULT_IDLE_TIMEOUT } from "../adapter.ts";
 import { AdapterHookable, type PerMessageDeflateOptions } from "../hooks.ts";
 import { Message } from "../message.ts";
@@ -122,32 +122,35 @@ export const _nodeAdapter: Adapter<NodeAdapter, NodeOptions> = (options = {}) =>
     });
     peers.add(peer);
     liveSockets.add(ws as HeartbeatWS);
+    const hb = ws as HeartbeatWS;
+    const markAlive = () => {
+      hb._isAlive = true;
+    };
     if (idleTimeoutMs > 0) {
       // Standard `ws` liveness pattern: `_isAlive` is reset to `true` on any
       // inbound traffic (pong, message, ping) and on connect, and the idle
       // sweep flips it to `false` right before pinging. A peer still `false`
       // at the next sweep saw no traffic for a whole interval and never
       // answered the probe ping, so its connection is presumed dead.
-      (ws as HeartbeatWS)._isAlive = true;
-      const markAlive = () => {
-        (ws as HeartbeatWS)._isAlive = true;
-      };
+      hb._isAlive = true;
       ws.on("pong", markAlive);
       ws.on("ping", markAlive);
       ws.on("message", markAlive);
     }
     hooks.callHook("open", peer); // ws is already open
-    ws.on("message", (rawData: NodeBuffer | ArrayBuffer | NodeBuffer[], isBinary: boolean) => {
+    const onMessage = (rawData: NodeBuffer | ArrayBuffer | NodeBuffer[], isBinary: boolean) => {
       const buff = Array.isArray(rawData) ? Buffer.concat(rawData) : rawData;
       const data = !isBinary && !(buff instanceof ArrayBuffer) ? buff.toString("utf8") : buff;
       hooks.callHook("message", peer, new Message(data, peer));
-    });
+    };
+    ws.on("message", onMessage);
     // `ws` auto-replies to an inbound ping with a pong per the spec; these
     // hooks only observe the control frames, they don't need to answer them.
-    ws.on("ping", (data: NodeBuffer) => {
+    const onPing = (data: NodeBuffer) => {
       hooks.callHook("ping", peer, data);
-    });
-    ws.on("pong", (data: NodeBuffer) => {
+    };
+    ws.on("ping", onPing);
+    const onPong = (data: NodeBuffer) => {
       // Skip our own liveness probe's echoed pong (see the idle sweep); it is
       // not an app-level pong and would otherwise fire the `pong` hook every
       // idle interval with a bogus payload.
@@ -155,11 +158,8 @@ export const _nodeAdapter: Adapter<NodeAdapter, NodeOptions> = (options = {}) =>
         return;
       }
       hooks.callHook("pong", peer, data);
-    });
-    ws.on("error", (error: Error) => {
-      peers.delete(peer);
-      hooks.callHook("error", peer, new WSError(error));
-    });
+    };
+    ws.on("pong", onPong);
     // `ws` has no drain event of its own; the underlying TCP socket emits
     // `drain` after a backpressured write flushes. Note this tracks the OS
     // socket buffer, which is an approximation of `peer.bufferedAmount` (the
@@ -168,15 +168,44 @@ export const _nodeAdapter: Adapter<NodeAdapter, NodeOptions> = (options = {}) =>
     const socket = (ws as WebSocketT & { _socket?: Duplex })._socket;
     const onDrain = () => hooks.callHook("drain", peer);
     socket?.on("drain", onDrain);
-    ws.on("close", (code: number, reason: Buffer) => {
+    const onError = (error: Error) => {
+      // Keep only the close listener: an errored socket normally emits `close`
+      // next, and that is where the final code/reason arrives.
+      ws.off("message", onMessage);
+      ws.off("ping", onPing);
+      ws.off("pong", onPong);
+      ws.off("error", onError);
+      ws.off("pong", markAlive);
+      ws.off("ping", markAlive);
+      ws.off("message", markAlive);
       peers.delete(peer);
-      liveSockets.delete(ws as HeartbeatWS);
+      socket?.off("drain", onDrain);
+      hooks.callHook("error", peer, new WSError(error));
+    };
+    ws.on("error", onError);
+    const onClose = (code: number, reason: Buffer) => {
+      // Release every listener this connection installed. The underlying
+      // socket/WebSocket can outlive our peer (e.g. a runtime or test retaining
+      // the handle), and these closures capture the peer, its request and its
+      // pub/sub Set — keeping them would leak one connection-shaped object per
+      // closed socket.
+      ws.off("message", onMessage);
+      ws.off("ping", onPing);
+      ws.off("pong", onPong);
+      ws.off("error", onError);
+      ws.off("close", onClose);
+      ws.off("pong", markAlive);
+      ws.off("ping", markAlive);
+      ws.off("message", markAlive);
+      peers.delete(peer);
+      liveSockets.delete(hb);
       socket?.off("drain", onDrain);
       hooks.callHook("close", peer, {
         code,
         reason: reason?.toString(),
       });
-    });
+    };
+    ws.on("close", onClose);
   });
 
   // Single shared idle sweep for all peers rather than a timer per connection.
@@ -194,6 +223,10 @@ export const _nodeAdapter: Adapter<NodeAdapter, NodeOptions> = (options = {}) =>
   if (idleTimeoutMs > 0) {
     idleTimer = setInterval(() => {
       for (const ws of liveSockets) {
+        if (ws.readyState !== 1 /* OPEN */) {
+          liveSockets.delete(ws);
+          continue;
+        }
         if (ws._isAlive === false) {
           ws.terminate();
           continue;
@@ -206,8 +239,21 @@ export const _nodeAdapter: Adapter<NodeAdapter, NodeOptions> = (options = {}) =>
         }
       }
     }, sweepMs);
-    // Don't let the sweep keep an otherwise-idle process alive.
-    idleTimer.unref?.();
+    // Don't let the sweep keep an otherwise-idle process alive. Serverless
+    // runtimes may suspend the isolate as soon as the only referenced handles
+    // are gone — which would also stop the keepalive pings — so keep the timer
+    // referenced there (the deploy platform owns shutdown instead).
+    const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
+      ?.env;
+    const serverless =
+      env?.VERCEL ||
+      env?.AWS_LAMBDA_FUNCTION_NAME ||
+      env?.NETLIFY ||
+      env?.CF_PAGES ||
+      env?.DENO_DEPLOYMENT_ID;
+    if (!serverless) {
+      idleTimer.unref?.();
+    }
     // Stop sweeping once the server is gone.
     wss.on("close", stopSweep);
   }
@@ -232,7 +278,8 @@ export const _nodeAdapter: Adapter<NodeAdapter, NodeOptions> = (options = {}) =>
       // `ws` only adds one once the handshake is handed to it. Until then, a
       // client reset (e.g. during an async `upgrade` hook, or while writing a
       // rejection) would be an unhandled `error` event and crash the process.
-      socket.on("error", () => socket.destroy());
+      const onSocketError = () => socket.destroy();
+      socket.on("error", onSocketError);
 
       const request = webRequest || new NodeReqProxy(nodeReq);
 
@@ -270,6 +317,9 @@ export const _nodeAdapter: Adapter<NodeAdapter, NodeOptions> = (options = {}) =>
       (nodeReq as AugmentedReq)._context = context;
       (nodeReq as AugmentedReq)._namespace = namespace;
       handleUpgradeWithDeflate(wss, perMessageDeflate, nodeReq, socket, head, (ws) => {
+        // `ws` installs its own error listener during the handshake; ours was
+        // only a guard for the pre-upgrade window.
+        socket.off("error", onSocketError);
         wss.emit("connection", ws, nodeReq);
       });
     },
@@ -359,6 +409,7 @@ class NodePeer extends Peer<{
       // `undefined` would disable that.
       compress: options?.compress ?? true,
     });
+    flushWebSocket(this._internal.ws);
     return this._internal.ws.bufferedAmount;
   }
 
@@ -376,6 +427,7 @@ class NodePeer extends Peer<{
     for (const peer of this._internal.peers) {
       if (peer !== this && peer._topics.has(topic)) {
         peer._internal.ws.send(dataBuff, sendOptions);
+        flushWebSocket(peer._internal.ws);
       }
     }
   }

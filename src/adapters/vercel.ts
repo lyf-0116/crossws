@@ -37,6 +37,7 @@ interface VercelUpgrade {
 
 interface VercelRequestContext {
   upgradeWebSocket?: () => VercelUpgrade | undefined;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 // --- adapter ---
@@ -60,6 +61,7 @@ const vercelAdapter: Adapter<VercelAdapter, VercelOptions> = (options = {}) => {
     }
 
     await wss.handleUpgrade(upgrade.req, upgrade.socket, upgrade.head, request);
+    _keepAlive(upgrade.socket);
 
     return new Response(null, { status: 204 });
   }
@@ -81,6 +83,7 @@ const vercelAdapter: Adapter<VercelAdapter, VercelOptions> = (options = {}) => {
       upgrade.head,
       new NodeRequest({ req, res }),
     );
+    _keepAlive(upgrade.socket);
 
     if (!res.headersSent && !res.writableEnded) {
       res.statusCode = 204;
@@ -123,4 +126,20 @@ function _getVercelRequestContext(): VercelRequestContext | undefined {
     return;
   }
   return context as VercelRequestContext;
+}
+
+// Vercel may freeze a function isolate once its handler returns. Keep the
+// invocation associated with the socket until it closes so timers (notably the
+// Node adapter's keepalive sweep) continue to run while the connection is idle.
+function _keepAlive(socket: Duplex): void {
+  const context = _getVercelRequestContext();
+  if (typeof context?.waitUntil !== "function" || socket.destroyed) {
+    return;
+  }
+  const closed = new Promise<void>((resolve) => socket.once("close", resolve));
+  try {
+    context.waitUntil(closed);
+  } catch {
+    // Ignore a runtime that rejects long-lived waitUntil promises.
+  }
 }

@@ -1,7 +1,7 @@
 import type { AdapterOptions, AdapterInstance, Adapter } from "../adapter.ts";
 import type * as web from "../../types/web.ts";
 import { toString } from "../utils.ts";
-import { adapterUtils, getPeers } from "../adapter.ts";
+import { adapterUtils, DEFAULT_IDLE_TIMEOUT, getPeers } from "../adapter.ts";
 import { AdapterHookable } from "../hooks.ts";
 import { Message } from "../message.ts";
 import { Peer, type PeerContext } from "../peer.ts";
@@ -25,6 +25,26 @@ const sseAdapter: Adapter<SSEAdapter, SSEOptions> = (opts = {}) => {
   const globalPeers = new Map<string, Set<SSEPeer>>();
   const peersMap = opts.bidir ? new Map<string, SSEPeer>() : undefined;
   const baseUtils = adapterUtils(globalPeers, opts);
+  const idleTimeoutMs = (opts.idleTimeout ?? DEFAULT_IDLE_TIMEOUT) * 1000;
+  const livePeers = new Set<SSEPeer>();
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  const stopHeartbeat = () => {
+    if (heartbeatTimer !== undefined) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+  };
+  const startHeartbeat = () => {
+    if (idleTimeoutMs <= 0 || heartbeatTimer !== undefined) {
+      return;
+    }
+    heartbeatTimer = setInterval(() => {
+      for (const peer of livePeers) {
+        peer._sendComment("crossws-ping");
+      }
+    }, idleTimeoutMs);
+    heartbeatTimer.unref?.();
+  };
 
   return {
     ...baseUtils,
@@ -42,6 +62,19 @@ const sseAdapter: Adapter<SSEAdapter, SSEOptions> = (opts = {}) => {
         peer = peersMap?.get(id) as SSEPeer;
         if (!peer) {
           return new Response("invalid peer id", { status: 400 });
+        }
+        const closeCode = request.headers.get("x-crossws-close-code");
+        if (closeCode !== null) {
+          const code = Number.parseInt(closeCode, 10);
+          const rawReason = request.headers.get("x-crossws-close-reason") || "";
+          let reason = rawReason;
+          try {
+            reason = decodeURIComponent(rawReason);
+          } catch {
+            // Keep the raw value if it was not URI-encoded.
+          }
+          await peer._closeFromClient(code, reason);
+          return new Response(null, { status: 204 });
         }
         const stream = request.body.pipeThrough(new TextDecoderStream());
         try {
@@ -65,8 +98,12 @@ const sseAdapter: Adapter<SSEAdapter, SSEOptions> = (opts = {}) => {
           context,
           namespace,
           sync: baseUtils.sync,
+          livePeers,
+          stopHeartbeat,
         });
         peers.add(peer);
+        livePeers.add(peer);
+        startHeartbeat();
         if (opts.bidir) {
           peersMap!.set(peer.id, peer);
           peer._sendEvent("crossws-id", peer.id);
@@ -108,9 +145,12 @@ class SSEPeer extends Peer<{
   context: PeerContext;
   namespace: string;
   sync?: SyncDriver;
+  livePeers: Set<SSEPeer>;
+  stopHeartbeat: () => void;
 }> {
   _sseStream: ReadableStream; // server -> client
   _sseStreamController?: ReadableStreamDefaultController;
+  _closed = false;
 
   constructor(_internal: SSEPeer["_internal"]) {
     super(_internal);
@@ -122,9 +162,14 @@ class SSEPeer extends Peer<{
         _internal.hooks.callHook("open", this);
       },
       cancel: () => {
+        if (this._closed) {
+          return;
+        }
+        this._closed = true;
         _internal.ws.readyState = 2; /* CLOSING */
         _internal.peers.delete(this);
         _internal.peersMap?.delete(this.id);
+        this._cleanup();
         Promise.resolve(this._internal.hooks.callHook("close", this)).finally(() => {
           _internal.ws.readyState = 3; /* CLOSED */
         });
@@ -135,6 +180,12 @@ class SSEPeer extends Peer<{
   _sendEvent(event: string, data: string) {
     const lines = data.split("\n");
     this._sseStreamController?.enqueue(`event: ${event}\n${lines.map((l) => `data: ${l}`)}\n\n`);
+  }
+
+  _sendComment(comment: string) {
+    // SSE comments are ignored by EventSource, so they keep the underlying
+    // HTTP stream active without surfacing as application messages.
+    this._sseStreamController?.enqueue(`: ${comment}\n\n`);
   }
 
   send(data: unknown) {
@@ -151,8 +202,38 @@ class SSEPeer extends Peer<{
     }
   }
 
-  close() {
+  close(code?: number, reason?: string) {
+    if (this._closed || this._internal.ws.readyState !== 1 /* OPEN */) {
+      return;
+    }
+    this._closed = true;
+    this._sendEvent("crossws-close", JSON.stringify({ code, reason }));
+    this._cleanup();
+    this._internal.peers.delete(this);
+    this._internal.peersMap?.delete(this.id);
+    Promise.resolve(this._internal.hooks.callHook("close", this, { code, reason }));
     this._sseStreamController?.close();
+    this._internal.ws.readyState = 3; /* CLOSED */
+  }
+
+  async _closeFromClient(code: number, reason: string) {
+    if (this._closed) {
+      return;
+    }
+    this._closed = true;
+    this._cleanup();
+    this._internal.peers.delete(this);
+    this._internal.peersMap?.delete(this.id);
+    await this._internal.hooks.callHook("close", this, { code, reason });
+    this._sseStreamController?.close();
+    this._internal.ws.readyState = 3; /* CLOSED */
+  }
+
+  _cleanup() {
+    this._internal.livePeers.delete(this);
+    if (this._internal.livePeers.size === 0) {
+      this._internal.stopHeartbeat();
+    }
   }
 }
 

@@ -1,7 +1,7 @@
 import type { AdapterOptions, AdapterInstance, Adapter } from "../adapter.ts";
 import type { WebSocket } from "../../types/web.ts";
 import type uws from "uWebSockets.js";
-import { toBufferLike } from "../utils.ts";
+import { flushWebSocket, toBufferLike } from "../utils.ts";
 import { adapterUtils, getPeers, DEFAULT_IDLE_TIMEOUT } from "../adapter.ts";
 import { AdapterHookable } from "../hooks.ts";
 import { Message } from "../message.ts";
@@ -59,6 +59,7 @@ const uwsAdapter: Adapter<UWSAdapter, UWSOptions> = (options = {}) => {
         const peer = getPeer(ws, peers, baseUtils.sync, hooks);
         ((peer as any)._internal.ws as UwsWebSocketProxy).readyState = 2; /* CLOSING */
         peers.delete(peer);
+        ws.getUserData().peer = undefined;
         hooks.callHook("close", peer, {
           code,
           reason: message?.toString(),
@@ -285,7 +286,9 @@ class UWSPeer extends Peer<{
   send(data: unknown, options?: { compress?: boolean }): number {
     const dataBuff = toBufferLike(data);
     const isBinary = typeof dataBuff !== "string";
-    return this._internal.uws.send(dataBuff, isBinary, options?.compress);
+    const result = this._internal.uws.send(dataBuff, isBinary, options?.compress);
+    flushWebSocket(this._internal.uws);
+    return result;
   }
 
   override subscribe(topic: string): void {
@@ -302,6 +305,7 @@ class UWSPeer extends Peer<{
     const data = toBufferLike(message);
     const isBinary = typeof data !== "string";
     this._internal.uws.publish(topic, data, isBinary, options?.compress);
+    flushWebSocket(this._internal.uws);
     return 0;
   }
 

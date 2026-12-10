@@ -47,6 +47,7 @@ export class WebSocketSSE extends _EventTarget implements web.WebSocket {
   #id?: string;
   #sendController?: ReadableStreamDefaultController<string>;
   #queue: any[] = [];
+  #closed = false;
 
   constructor(url: string, init?: string | string[] | WebSocketSSEOptions) {
     super();
@@ -63,68 +64,128 @@ export class WebSocketSSE extends _EventTarget implements web.WebSocket {
 
     this.#sse = new EventSource(this.url);
 
-    this.#sse.addEventListener("open", (_sseEvent) => {
+    const onOpen = (_sseEvent: Event) => {
       this.readyState = WebSocketSSE.OPEN;
       const event = new Event("open");
       this.onopen?.(event);
       this.dispatchEvent(event);
-    });
+    };
 
-    this.#sse.addEventListener("message", (sseEvent) => {
+    const onMessage = (sseEvent: MessageEvent) => {
       const _event = new MessageEvent("message", {
         data: sseEvent.data,
       });
       this.onmessage?.(_event);
       this.dispatchEvent(_event);
-    });
+    };
+
+    const onServerClose = (sseEvent: MessageEvent) => {
+      let code: number | undefined;
+      let reason: string | undefined;
+      try {
+        const details = JSON.parse(sseEvent.data);
+        if (typeof details?.code === "number") code = details.code;
+        if (typeof details?.reason === "string") reason = details.reason;
+      } catch {
+        // Ignore malformed control frames; still complete the close locally.
+      }
+      this.#finishClose(code, reason, true);
+    };
+
+    const onPeerId = (sseEvent: MessageEvent) => {
+      this.#id = sseEvent.data;
+      if (this.#options.stream) {
+        fetch(this.url, {
+          method: "POST",
+          // @ts-expect-error
+          duplex: "half",
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-crossws-id": this.#id!,
+          },
+          body: new ReadableStream({
+            start: (controller) => {
+              this.#sendController = controller;
+            },
+            cancel: () => {
+              this.#sendController = undefined;
+            },
+          }).pipeThrough(new TextEncoderStream()),
+        }).catch(() => {});
+      }
+      for (const data of this.#queue) {
+        this.send(data);
+      }
+      this.#queue = [];
+    };
 
     if (this.#options.bidir) {
-      this.#sse.addEventListener("crossws-id", (sseEvent) => {
-        this.#id = sseEvent.data;
-        if (this.#options.stream) {
-          fetch(this.url, {
-            method: "POST",
-            // @ts-expect-error
-            duplex: "half",
-            headers: {
-              "content-type": "application/octet-stream",
-              "x-crossws-id": this.#id!,
-            },
-            body: new ReadableStream({
-              start: (controller) => {
-                this.#sendController = controller;
-              },
-              cancel: () => {
-                this.#sendController = undefined;
-              },
-            }).pipeThrough(new TextEncoderStream()),
-          }).catch(() => {});
-        }
-        for (const data of this.#queue) {
-          this.send(data);
-        }
-        this.#queue = [];
-      });
+      this.#sse.addEventListener("crossws-id", onPeerId);
     }
 
-    this.#sse.addEventListener("error", (_sseEvent) => {
+    const onError = (_sseEvent: Event) => {
       const event = new Event("error");
       this.onerror?.(event);
       this.dispatchEvent(event);
-    });
+    };
 
-    this.#sse.addEventListener("close", (_sseEvent) => {
-      this.readyState = WebSocketSSE.CLOSED;
-      const event = new Event("close") as unknown as web.CloseEvent;
-      this.onclose?.(event);
-      this.dispatchEvent(event);
-    });
+    const onTransportClose = (_sseEvent: Event) => {
+      // If the server sent its close control event first, `#finishClose` has
+      // already run and carried the real code/reason.
+      this.#finishClose(1006, "", false);
+    };
+
+    this.#sse.addEventListener("open", onOpen);
+    this.#sse.addEventListener("message", onMessage);
+    this.#sse.addEventListener("crossws-close", onServerClose);
+    this.#sse.addEventListener("error", onError);
+    this.#sse.addEventListener("close", onTransportClose);
+    this.#cleanupListeners = () => {
+      this.#sse.removeEventListener("open", onOpen);
+      this.#sse.removeEventListener("message", onMessage);
+      this.#sse.removeEventListener("crossws-close", onServerClose);
+      this.#sse.removeEventListener("crossws-id", onPeerId);
+      this.#sse.removeEventListener("error", onError);
+      this.#sse.removeEventListener("close", onTransportClose);
+    };
   }
 
-  close(_code?: number, _reason?: string): void {
-    this.readyState = WebSocketSSE.CLOSING;
-    this.#sse.close();
+  #cleanupListeners: () => void = () => {};
+
+  #finishClose(code: number | undefined, reason: string | undefined, wasClean: boolean): void {
+    if (this.#closed) {
+      return;
+    }
+    this.#closed = true;
     this.readyState = WebSocketSSE.CLOSED;
+    this.#cleanupListeners();
+    this.#sendController = undefined;
+    this.#queue = [];
+    this.#sse.close();
+    const event = createCloseEvent(code ?? 1006, reason ?? "", wasClean);
+    this.onclose?.(event);
+    this.dispatchEvent(event);
+  }
+
+  close(code?: number, reason?: string): void {
+    if (this.#closed) {
+      return;
+    }
+    this.readyState = WebSocketSSE.CLOSING;
+    if (this.#id && this.#options.bidir) {
+      // Let the server observe the same code/reason a WebSocket close frame
+      // would carry. This is best-effort (the page may be unloading).
+      fetch(this.url, {
+        method: "POST",
+        keepalive: true,
+        headers: {
+          "x-crossws-id": this.#id,
+          "x-crossws-close-code": String(code ?? 1000),
+          "x-crossws-close-reason": encodeURIComponent(reason ?? ""),
+        },
+      }).catch(() => {});
+    }
+    this.#finishClose(code ?? 1000, reason ?? "", true);
   }
 
   async send(data: any): Promise<void> {
@@ -150,4 +211,11 @@ export class WebSocketSSE extends _EventTarget implements web.WebSocket {
       body: data,
     });
   }
+}
+
+function createCloseEvent(code: number, reason: string, wasClean: boolean): web.CloseEvent {
+  if (typeof CloseEvent === "function") {
+    return new CloseEvent("close", { code, reason, wasClean });
+  }
+  return Object.assign(new Event("close"), { code, reason, wasClean }) as web.CloseEvent;
 }

@@ -1,5 +1,5 @@
 import type { AdapterOptions, AdapterInstance, Adapter } from "../adapter.ts";
-import { toBufferLike } from "../utils.ts";
+import { flushWebSocket, toBufferLike } from "../utils.ts";
 import { adapterUtils, getPeers, DEFAULT_IDLE_TIMEOUT } from "../adapter.ts";
 import { AdapterHookable } from "../hooks.ts";
 import { Message } from "../message.ts";
@@ -100,28 +100,46 @@ const bunnyAdapter: Adapter<BunnyAdapter, BunnyOptions> = (options = {}) => {
       });
       peers.add(peer);
 
-      socket.addEventListener("open", () => {
+      function onOpen() {
         hooks.callHook("open", peer);
-      });
+      }
 
-      socket.addEventListener("message", (event: any) => {
+      function onMessage(event: any) {
         hooks.callHook("message", peer, new Message(event.data, peer, event));
-      });
+      }
 
-      socket.addEventListener("close", (event: any) => {
+      function cleanup(keepClose = false) {
+        socket.removeEventListener("open", onOpen);
+        socket.removeEventListener("message", onMessage);
+        socket.removeEventListener("error", onError);
+        if (!keepClose) {
+          socket.removeEventListener("close", onClose);
+        }
+      }
+
+      function onClose(event: any) {
+        cleanup();
         peers.delete(peer);
         settleClosed();
         hooks.callHook("close", peer, {
           code: event.code,
           reason: event.reason,
         });
-      });
+      }
 
-      socket.addEventListener("error", (error) => {
+      function onError(error: Event) {
+        // Keep the close listener: a transport error is normally followed by
+        // the close event that carries the actual close code and reason.
+        cleanup(true);
         peers.delete(peer);
         settleClosed();
         hooks.callHook("error", peer, new WSError(error));
-      });
+      }
+
+      socket.addEventListener("open", onOpen);
+      socket.addEventListener("message", onMessage);
+      socket.addEventListener("close", onClose);
+      socket.addEventListener("error", onError);
 
       return response;
     },
@@ -146,7 +164,9 @@ class BunnyPeer extends Peer<{
   }
 
   send(data: unknown) {
-    return this._internal.ws.send(toBufferLike(data));
+    const result = this._internal.ws.send(toBufferLike(data));
+    flushWebSocket(this._internal.ws);
+    return result;
   }
 
   _publish(topic: string, data: unknown) {
@@ -154,6 +174,7 @@ class BunnyPeer extends Peer<{
     for (const peer of this._internal.peers) {
       if (peer !== this && peer._topics.has(topic)) {
         peer._internal.ws.send(dataBuff);
+        flushWebSocket(peer._internal.ws);
       }
     }
   }

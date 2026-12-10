@@ -1,6 +1,6 @@
 import type { AdapterInstance, Adapter } from "../adapter.ts";
 import type { DenoOptions } from "./_options.ts";
-import { toBufferLike } from "../utils.ts";
+import { flushWebSocket, toBufferLike } from "../utils.ts";
 import { adapterUtils, getPeers, DEFAULT_IDLE_TIMEOUT } from "../adapter.ts";
 import { AdapterHookable } from "../hooks.ts";
 import { Message } from "../message.ts";
@@ -70,20 +70,37 @@ const denoAdapter: Adapter<DenoAdapter, DenoOptions> = (options = {}) => {
         sync: baseUtils.sync,
       });
       peers.add(peer);
-      upgrade.socket.addEventListener("open", () => {
+      const socket = upgrade.socket;
+      function onOpen() {
         hooks.callHook("open", peer);
-      });
-      upgrade.socket.addEventListener("message", (event) => {
+      }
+      function onMessage(event: MessageEvent) {
         hooks.callHook("message", peer, new Message(event.data, peer, event));
-      });
-      upgrade.socket.addEventListener("close", () => {
+      }
+      function cleanup(keepClose = false) {
+        socket.removeEventListener("open", onOpen);
+        socket.removeEventListener("message", onMessage);
+        socket.removeEventListener("error", onError);
+        if (!keepClose) {
+          socket.removeEventListener("close", onClose);
+        }
+      }
+      function onClose(event: CloseEvent) {
+        cleanup();
         peers.delete(peer);
-        hooks.callHook("close", peer, {});
-      });
-      upgrade.socket.addEventListener("error", (error) => {
+        hooks.callHook("close", peer, { code: event.code, reason: event.reason });
+      }
+      function onError(error: Event) {
+        // Keep the close listener: a transport error is normally followed by
+        // the close event that carries the actual close code and reason.
+        cleanup(true);
         peers.delete(peer);
         hooks.callHook("error", peer, new WSError(error));
-      });
+      }
+      socket.addEventListener("open", onOpen);
+      socket.addEventListener("message", onMessage);
+      socket.addEventListener("close", onClose);
+      socket.addEventListener("error", onError);
       return upgrade.response;
     },
   };
@@ -124,7 +141,9 @@ class DenoPeer extends Peer<{
   }
 
   send(data: unknown) {
-    return this._internal.ws.send(toBufferLike(data));
+    const result = this._internal.ws.send(toBufferLike(data));
+    flushWebSocket(this._internal.ws);
+    return result;
   }
 
   _publish(topic: string, data: unknown) {
@@ -132,6 +151,7 @@ class DenoPeer extends Peer<{
     for (const peer of this._internal.peers) {
       if (peer !== this && peer._topics.has(topic)) {
         peer._internal.ws.send(dataBuff);
+        flushWebSocket(peer._internal.ws);
       }
     }
   }
